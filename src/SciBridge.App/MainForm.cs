@@ -24,6 +24,11 @@ internal sealed class MainForm : Form
     private readonly CheckBox _extractBox = new();
     private readonly CheckBox _symlinkCreateBox = new();
     private readonly Label _writeWarning = new();
+    private readonly Dictionary<Control, Color> _originalForeColors = new();
+    private readonly Dictionary<LinkLabel, (Color Link, Color Active, Color Visited)> _originalLinks = new();
+    private readonly ContextMenuStrip _kittyMenu = new();
+    private HelloKittyCorner? _kitty;
+    private bool _partyMode;
     private readonly Label _writeHint = new();
     private readonly TableLayoutPanel _writeOptions = new();
     private readonly Button _connectButton = new();
@@ -63,8 +68,7 @@ internal sealed class MainForm : Form
         MinimumSize = new Size(680, 620);
         StartPosition = FormStartPosition.CenterScreen;
 
-        try { Font = new Font("Microsoft YaHei UI", 9F); }
-        catch { /* Keep the default font if that family is unavailable. */ }
+        Font = CreateUiFont();
 
         var root = new TableLayoutPanel
         {
@@ -92,7 +96,7 @@ internal sealed class MainForm : Form
         var subtitle = new Label
         {
             AutoSize = true,
-            MaximumSize = new Size(730, 0),
+            MaximumSize = new Size(540, 0),
             ForeColor = SystemColors.GrayText,
             Text = "在本机连接机构服务器。默认只读；需要时可按需开启受控的新建/复制/解压/符号链接权限。" +
                    "没有覆盖、删除、改名或远程命令。密码只用在这台电脑上。",
@@ -142,7 +146,8 @@ internal sealed class MainForm : Form
         _readBox.Text = "允许读取（始终开启）";
         _readBox.AutoSize = true;
         _readBox.Checked = true;
-        _readBox.Enabled = false;
+        _readBox.AutoCheck = false;
+        _readBox.TabStop = false;
         AddFullWidthRow(fields, _readBox);
 
         _writeBox.Text = "允许写入（受控的新建/复制/解压/符号链接，不覆盖或删除）";
@@ -338,6 +343,21 @@ internal sealed class MainForm : Form
         root.Controls.Add(footer, 0, 6);
 
         Controls.Add(root);
+
+        // ---- tiny corner easter egg: code-drawn Hello Kitty
+        _kitty = new HelloKittyCorner
+        {
+            Location = new Point(ClientSize.Width - 64 - 18, 10),
+            Anchor = AnchorStyles.Top | AnchorStyles.Right,
+        };
+        _kitty.ToggleRequested += (_, _) => SetPartyMode(!_partyMode);
+        _kittyMenu.Items.Add("随机文字颜色", null, (_, _) => SetPartyMode(true));
+        _kittyMenu.Items.Add("恢复默认颜色", null, (_, _) => SetPartyMode(false));
+        _kittyMenu.Opening += (_, _) => ColorKittyMenu();
+        _kitty.ContextMenuStrip = _kittyMenu;
+        Controls.Add(_kitty);
+        _kitty.BringToFront();
+
         AcceptButton = _connectButton;
         Shown += (_, _) => StartUpdateCheck();
 
@@ -447,6 +467,134 @@ internal sealed class MainForm : Form
         _symlinkCreateBox.Enabled = enabled;
         _writeWarning.Visible = enabled;
         _writeHint.Visible = enabled;
+    }
+
+    private static Font CreateUiFont()
+    {
+        // Windows has Microsoft YaHei. Wine/minimal Linux prefixes may not,
+        // so fall back to an installed CJK family before using the generic font.
+        var candidates = new[]
+        {
+            "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC",
+            "Noto Sans CJK TC", "Source Han Sans SC", "WenQuanYi Zen Hei",
+            "SimSun", "Arial Unicode MS",
+        };
+        try
+        {
+            var installed = FontFamily.Families
+                .Select(f => f.Name)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var name = candidates.FirstOrDefault(installed.Contains);
+            if (name is not null) return new Font(name, 9F);
+        }
+        catch { /* fall through */ }
+        return new Font(FontFamily.GenericSansSerif, 9F);
+    }
+
+    private void SetPartyMode(bool enabled)
+    {
+        _partyMode = enabled;
+        if (_kitty is not null)
+            _kitty.Party = enabled;
+
+        if (enabled)
+            ApplyPartyColors();
+        else
+            RestoreOriginalColors();
+    }
+
+    private void ApplyPartyColors()
+    {
+        foreach (var control in Descendants(this))
+        {
+            if (ReferenceEquals(control, _kitty) || control is Form)
+                continue;
+            if (string.IsNullOrEmpty(control.Text))
+                continue;
+
+            if (!_originalForeColors.ContainsKey(control))
+                _originalForeColors[control] = control.ForeColor;
+
+            var color = NextReadableColor();
+            control.ForeColor = color;
+
+            if (control is LinkLabel link)
+            {
+                if (!_originalLinks.ContainsKey(link))
+                {
+                    _originalLinks[link] = (link.LinkColor, link.ActiveLinkColor, link.VisitedLinkColor);
+                }
+                link.LinkColor = color;
+                link.ActiveLinkColor = color;
+                link.VisitedLinkColor = color;
+            }
+        }
+    }
+
+    private void RestoreOriginalColors()
+    {
+        foreach (var (control, color) in _originalForeColors)
+        {
+            if (!control.IsDisposed)
+                control.ForeColor = color;
+        }
+        foreach (var (link, colors) in _originalLinks)
+        {
+            if (link.IsDisposed) continue;
+            link.LinkColor = colors.Link;
+            link.ActiveLinkColor = colors.Active;
+            link.VisitedLinkColor = colors.Visited;
+        }
+        ColorKittyMenu();
+    }
+
+    private void ColorKittyMenu()
+    {
+        foreach (ToolStripItem item in _kittyMenu.Items)
+            item.ForeColor = _partyMode ? NextReadableColor() : SystemColors.ControlText;
+    }
+
+    private static IEnumerable<Control> Descendants(Control parent)
+    {
+        foreach (Control child in parent.Controls)
+        {
+            yield return child;
+            foreach (var grandchild in Descendants(child))
+                yield return grandchild;
+        }
+    }
+
+    private static Color NextReadableColor()
+    {
+        // Keep colours dark and saturated so they stay legible on the light
+        // window/control backgrounds used throughout the form.
+        for (var i = 0; i < 24; i++)
+        {
+            var color = HelloKittyCorner.TextColors[Random.Shared.Next(HelloKittyCorner.TextColors.Length)];
+            if (Contrast(color, Color.White) >= 4.5 &&
+                Contrast(color, SystemColors.Control) >= 4.5)
+                return color;
+        }
+        return Color.FromArgb(72, 28, 88);
+    }
+
+    private static double Contrast(Color a, Color b)
+    {
+        var la = RelativeLuminance(a);
+        var lb = RelativeLuminance(b);
+        var lighter = Math.Max(la, lb);
+        var darker = Math.Min(la, lb);
+        return (lighter + 0.05) / (darker + 0.05);
+    }
+
+    private static double RelativeLuminance(Color color)
+    {
+        static double Channel(byte value)
+        {
+            var s = value / 255.0;
+            return s <= 0.03928 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+        }
+        return 0.2126 * Channel(color.R) + 0.7152 * Channel(color.G) + 0.0722 * Channel(color.B);
     }
 
     private void OpenAuditFolder()
