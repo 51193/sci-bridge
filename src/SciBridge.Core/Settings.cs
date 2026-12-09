@@ -21,6 +21,10 @@ public sealed class Settings
     public bool AllowUpload { get; set; } = true;
     /// <summary>Create directories; only meaningful when AllowWrite is true.</summary>
     public bool AllowMkdir { get; set; } = true;
+    public bool AllowCopyFile { get; set; }
+    public bool AllowCopyDirectory { get; set; }
+    public bool AllowExtract { get; set; }
+    public bool AllowSymlink { get; set; }
     public bool RememberPassword { get; set; }
 
     /// <summary>Base64 DPAPI blob, or empty. Never a plaintext password.</summary>

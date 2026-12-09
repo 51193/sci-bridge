@@ -32,6 +32,10 @@ static async Task<int> ServeAsync(string[] args)
     var allowSymlinks = false;
     var allowUpload = false;
     var allowMkdir = false;
+    var allowCopyFile = false;
+    var allowCopyDirectory = false;
+    var allowExtract = false;
+    var allowSymlink = false;
     var autoAccept = true;
 
     for (var i = 0; i < args.Length; i++)
@@ -47,6 +51,10 @@ static async Task<int> ServeAsync(string[] args)
             case "--allow-symlinks": allowSymlinks = true; break;
             case "--allow-upload": allowUpload = true; break;
             case "--allow-mkdir": allowMkdir = true; break;
+            case "--allow-copy-file": allowCopyFile = true; break;
+            case "--allow-copy-dir": allowCopyDirectory = true; break;
+            case "--allow-extract": allowExtract = true; break;
+            case "--allow-symlink": allowSymlink = true; break;
             case "--reject-hostkey": autoAccept = false; break;
             default:
                 Console.Error.WriteLine($"未知参数：{args[i]}");
@@ -64,7 +72,8 @@ static async Task<int> ServeAsync(string[] args)
             store,
             interaction);
 
-        using var bridge = BridgeHost.Start(fs, host, port, user, allowUpload, allowMkdir);
+        using var bridge = BridgeHost.Start(fs, host, port, user, allowUpload, allowMkdir,
+            allowCopyFile, allowCopyDirectory, allowExtract, allowSymlink);
 
         Console.WriteLine("READY " + bridge.Session.ToJson().Replace('\n', ' ').Replace('\r', ' '));
         Console.WriteLine("----- HANDOFF -----");

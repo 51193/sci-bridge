@@ -66,6 +66,10 @@ public sealed class HealthDto
     [JsonPropertyName("allowSymlinks")] public bool AllowSymlinks { get; set; }
     [JsonPropertyName("allowUpload")] public bool AllowUpload { get; set; }
     [JsonPropertyName("allowMkdir")] public bool AllowMkdir { get; set; }
+    [JsonPropertyName("allowCopyFile")] public bool AllowCopyFile { get; set; }
+    [JsonPropertyName("allowCopyDirectory")] public bool AllowCopyDirectory { get; set; }
+    [JsonPropertyName("allowExtract")] public bool AllowExtract { get; set; }
+    [JsonPropertyName("allowSymlink")] public bool AllowSymlink { get; set; }
     [JsonPropertyName("operations")] public List<string> Operations { get; set; } = new();
     [JsonPropertyName("writeOperations")] public List<string> WriteOperations { get; set; } = new();
     [JsonPropertyName("transport")] public string Transport { get; set; } = "";

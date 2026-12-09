@@ -108,7 +108,12 @@ class ReadOnlySftpServer(paramiko.SFTPServerInterface):
             if not self.allow_write:
                 raise IOError(errno.EACCES, "this server is read-only")
             real = self._real(path)
-            mode = "ab" if flags & os.O_APPEND else "wb" if flags & os.O_TRUNC else "r+b"
+            if flags & os.O_APPEND:
+                mode = "ab"
+            elif (flags & os.O_TRUNC) or (flags & os.O_CREAT and not os.path.exists(real)):
+                mode = "wb"
+            else:
+                mode = "r+b"
             try:
                 handle = paramiko.SFTPHandle(flags)
                 handle.filename = real
@@ -163,22 +168,42 @@ class ReadOnlySftpServer(paramiko.SFTPServerInterface):
         return paramiko.SFTP_OK
 
     def chattr(self, path, attr):
-        log_op(self.log_path, {"op": "WRITE_CHATTR", "path": path})
+        log_op(self.log_path, {"op": "WRITE_CHATTR", "path": path,
+                               "st_mode": getattr(attr, "st_mode", None),
+                               "st_mtime": getattr(attr, "st_mtime", None),
+                               "st_atime": getattr(attr, "st_atime", None)})
         if not self.allow_write:
             raise IOError(errno.EACCES, "this server is read-only (chattr)")
+        real = self._real(path)
+        if attr.st_mode is not None:
+            os.chmod(real, attr.st_mode)
+        if attr.st_mtime is not None:
+            os.utime(real, (attr.st_atime or attr.st_mtime, attr.st_mtime))
         return paramiko.SFTP_OK
 
     def symlink(self, target_path, path):
-        log_op(self.log_path, {"op": "WRITE_SYMLINK", "path": path})
+        log_op(self.log_path, {"op": "WRITE_SYMLINK", "path": path, "target": target_path})
         if not self.allow_write:
             raise IOError(errno.EACCES, "this server is read-only (symlink)")
-        os.symlink(self._real(target_path), self._real(path))
+        link_real = self._real(path)
+        if target_path.startswith("/"):
+            target_real = self._real(target_path)
+        else:
+            target_real = os.path.normpath(os.path.join(os.path.dirname(link_real), target_path))
+            if target_real != self.root and not target_real.startswith(self.root + os.sep):
+                raise IOError(errno.EACCES, "symlink target outside root")
+        os.symlink(target_path, link_real)
         return paramiko.SFTP_OK
 
     def setstat(self, path, attr):
         log_op(self.log_path, {"op": "WRITE_SETSTAT", "path": path})
         if not self.allow_write:
             raise IOError(errno.EACCES, "this server is read-only (setstat)")
+        real = self._real(path)
+        if attr.st_mode is not None:
+            os.chmod(real, attr.st_mode)
+        if attr.st_mtime is not None:
+            os.utime(real, (attr.st_atime or attr.st_mtime, attr.st_mtime))
         return paramiko.SFTP_OK
 
 

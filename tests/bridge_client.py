@@ -23,7 +23,9 @@ DEFAULT_DLL = pathlib.Path(__file__).resolve().parent.parent / "src/SciBridge.Te
 class Bridge:
     def __init__(self, ssh_port, known_hosts, allow_symlinks=False, user=USER,
                  password=PASSWORD, root=".", dll=DEFAULT_DLL,
-                 allow_upload=False, allow_mkdir=False, data_home=None):
+                 allow_upload=False, allow_mkdir=False,
+                 allow_copy_file=False, allow_copy_dir=False,
+                 allow_extract=False, allow_symlink=False, data_home=None):
         cmd = [
             "dotnet", str(dll), "serve",
             "--host", "127.0.0.1", "--port", str(ssh_port),
@@ -37,6 +39,14 @@ class Bridge:
             cmd.append("--allow-upload")
         if allow_mkdir:
             cmd.append("--allow-mkdir")
+        if allow_copy_file:
+            cmd.append("--allow-copy-file")
+        if allow_copy_dir:
+            cmd.append("--allow-copy-dir")
+        if allow_extract:
+            cmd.append("--allow-extract")
+        if allow_symlink:
+            cmd.append("--allow-symlink")
         env = None
         if data_home is not None:
             env = dict(os.environ)
@@ -133,6 +143,48 @@ def mkdir(bridge, path, format_name="text"):
         f"{bridge.base_url}mkdir?{query}",
         headers={"Content-Type": "application/octet-stream"},
         method="POST", data=b"")
+
+
+def copy_file(bridge, src, dst):
+    return request(bridge, "copy-file", method="POST", **{"from": src, "to": dst})
+
+
+def copy_dir(bridge, src, dst):
+    return request(bridge, "copy-dir", method="POST", **{"from": src, "to": dst})
+
+
+def extract(bridge, path, dest):
+    return request(bridge, "extract", method="POST", path=path, dest=dest)
+
+
+def symlink(bridge, path, target):
+    return request(bridge, "symlink", method="POST", path=path, target=target)
+
+
+def job(bridge, job_id):
+    status, body, headers = request(bridge, f"job/{job_id}", format="json")
+    return status, (json.loads(body) if status == 200 else None), body
+
+
+def wait_job(bridge, job_id, timeout=180, interval=0.2):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        status, dto, body = job(bridge, job_id)
+        if status != 200:
+            raise RuntimeError(f"job {job_id} lookup failed: {status} {body[:200]!r}")
+        last = dto
+        if dto["state"] in ("completed", "failed", "cancelled", "interrupted", "cleaned"):
+            return dto
+        time.sleep(interval)
+    raise TimeoutError(f"job {job_id} did not finish: {last}")
+
+
+def create_job(bridge, endpoint, **params):
+    status, body, _ = request(bridge, endpoint, method="POST", **params)
+    if status != 202:
+        raise RuntimeError(f"{endpoint} failed: {status} {body[:300]!r}")
+    return json.loads(body)
 
 
 def json_call(bridge, op, **params):

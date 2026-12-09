@@ -14,7 +14,9 @@ public static class HandoffText
         var scope = string.IsNullOrWhiteSpace(session.Root) || session.Root == "." ? "账号主目录" : session.Root;
         var home = string.IsNullOrWhiteSpace(session.Home) ? "(服务器未报告)" : session.Home;
         var baseUrl = session.Url.TrimEnd('/') + "/" + session.Token + "/";
-        var canWrite = session.AllowUpload || session.AllowMkdir;
+        var canWrite = session.AllowUpload || session.AllowMkdir ||
+                       session.AllowCopyFile || session.AllowCopyDirectory ||
+                       session.AllowExtract || session.AllowSymlink;
 
         var sb = new StringBuilder();
         sb.AppendLine(canWrite ? "【本机读写科研数据桥已连接】" : "【本机只读科研数据桥已连接】");
@@ -26,7 +28,11 @@ public static class HandoffText
             var writes = new List<string>();
             if (session.AllowUpload) writes.Add("上传新文件");
             if (session.AllowMkdir) writes.Add("创建目录");
-            sb.AppendLine($"访问方式：读写（仅 {string.Join(" / ", writes)}），仅绑定本机 127.0.0.1；关闭 SciBridge 后立即失效。");
+            if (session.AllowCopyFile) writes.Add("复制文件");
+            if (session.AllowCopyDirectory) writes.Add("复制文件夹");
+            if (session.AllowExtract) writes.Add("解压压缩包");
+            if (session.AllowSymlink) writes.Add("创建符号链接");
+            sb.AppendLine($"访问方式：读写（{string.Join(" / ", writes)}），仅绑定本机 127.0.0.1；关闭 SciBridge 后立即失效。");
             sb.AppendLine("写权限严格受限：不能覆盖已有文件，不能重命名、删除或执行远程命令。");
         }
         else
@@ -56,7 +62,7 @@ public static class HandoffText
         if (canWrite)
         {
             sb.AppendLine();
-            sb.AppendLine("写操作（仅在用户已勾选写权限时可用；单次上传上限 2 GiB）：");
+            sb.AppendLine("写操作（仅在用户已勾选写权限时可用；单次上传上限 50 GiB）：");
             if (session.AllowUpload)
             {
                 sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body -T \"<本机文件>\" \"{baseUrl}upload?path=<服务器上的新文件路径>\"");
@@ -66,6 +72,22 @@ public static class HandoffText
             {
                 sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body -X POST \"{baseUrl}mkdir?path=<新目录>\"");
                 sb.AppendLine("  只能创建一级新目录，父目录必须已存在。");
+            }
+            if (session.AllowCopyFile)
+                sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body -X POST \"{baseUrl}copy-file?from=<源文件>&to=<新文件>\"");
+            if (session.AllowCopyDirectory)
+                sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body -X POST \"{baseUrl}copy-dir?from=<源目录>&to=<新目录>\"");
+            if (session.AllowExtract)
+                sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body -X POST \"{baseUrl}extract?path=<压缩包>&dest=<新目录>\"");
+            if (session.AllowSymlink)
+                sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body -X POST \"{baseUrl}symlink?path=<新链接>&target=<根内相对目标>\"");
+            if (session.AllowCopyFile || session.AllowCopyDirectory || session.AllowExtract)
+            {
+                sb.AppendLine("复制/解压返回 202 + jobId；用下面的接口轮询，不要重复发起同一个大任务：");
+                sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body \"{baseUrl}job/<jobId>\"");
+                sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body -X POST \"{baseUrl}job/<jobId>/cancel\"");
+                sb.AppendLine("失败时 staging 会保留；检查后按提示调用 job-scoped cleanup（不是通用删除）：");
+                sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body -X POST \"{baseUrl}job/<jobId>/cleanup\"");
             }
             sb.AppendLine("写路径同样限制在可读范围内；符号链接默认拒绝。");
             sb.AppendLine("不要尝试覆盖、重命名、删除或执行命令——本工具没有这些操作。");

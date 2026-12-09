@@ -54,6 +54,10 @@ public static class TextRenderer
                 sb.AppendLine("allowSymlinks: " + (health.AllowSymlinks ? "true" : "false"));
                 sb.AppendLine("allowUpload: " + (health.AllowUpload ? "true" : "false"));
                 sb.AppendLine("allowMkdir: " + (health.AllowMkdir ? "true" : "false"));
+                sb.AppendLine("allowCopyFile: " + (health.AllowCopyFile ? "true" : "false"));
+                sb.AppendLine("allowCopyDirectory: " + (health.AllowCopyDirectory ? "true" : "false"));
+                sb.AppendLine("allowExtract: " + (health.AllowExtract ? "true" : "false"));
+                sb.AppendLine("allowSymlink: " + (health.AllowSymlink ? "true" : "false"));
                 sb.AppendLine("operations: " + string.Join(", ", health.Operations));
                 if (health.WriteOperations.Count > 0)
                     sb.AppendLine("writeOperations: " + string.Join(", ", health.WriteOperations));
@@ -64,6 +68,16 @@ public static class TextRenderer
                 return write.Operation == "upload"
                     ? $"uploaded: {write.Path} ({write.Bytes} bytes)"
                     : $"created: {write.Path}";
+
+            case BridgeResult.Payload { Dto: JobDto job }:
+                return $"job: {job.JobId}\nstate: {job.State}\noperation: {job.Operation}\n" +
+                       $"bytes: {job.Bytes}\nfiles: {job.Files}\n" +
+                       (string.IsNullOrEmpty(job.Error) ? "" : $"error: {job.Error}\n") +
+                       (string.IsNullOrEmpty(job.Hint) ? "" : $"hint: {job.Hint}");
+
+            case BridgeResult.Payload { Dto: List<JobDto> jobs }:
+                return string.Join("\n", jobs.Select(j =>
+                    $"{j.JobId} {j.State} {j.Operation} {j.Bytes}B {j.Files}f {j.Error}"));
 
             case BridgeResult.Raw raw:
             {

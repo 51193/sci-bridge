@@ -1,6 +1,10 @@
+using System.IO.Compression;
 using System.Text.RegularExpressions;
 using Renci.SshNet;
 using Renci.SshNet.Sftp;
+using SharpCompress.Archives;
+using SharpCompress.Common;
+using SharpCompress.Readers;
 
 namespace SciBridge;
 
@@ -9,9 +13,10 @@ public sealed record ReadResult(string Path, long Offset, long Size, byte[] Data
 internal readonly record struct Resolved(string RemotePath, string Name, SftpFileAttributes Attributes, bool IsSymlink);
 
 /// <summary>
-/// Every remote operation the tool can perform. There is deliberately no write,
-/// rename, delete, chmod or exec member anywhere in this type, and every path is
-/// first confined to <see cref="Root"/>.
+/// Every remote operation the tool can perform. Write operations are limited to
+/// adding new files/directories, controlled copies, extraction into a new
+/// directory, and a root-confined symlink; there is no overwrite, rename,
+/// arbitrary delete or remote exec. Every path is confined to <see cref="Root"/>.
 ///
 /// Note on symlinks: SSH.NET's GetAttributes issues LSTAT, so attributes never
 /// follow a link. That is what makes the default "inspect but never traverse a
@@ -54,9 +59,9 @@ public sealed class RemoteFs : IDisposable
         catch { return ""; }
     }
 
-    private T Run<T>(Func<T> action)
+    private T Run<T>(Func<T> action, CancellationToken ct = default)
     {
-        _gate.Wait();
+        _gate.Wait(ct);
         try
         {
             if (!_sftp.IsConnected)
@@ -492,6 +497,804 @@ public sealed class RemoteFs : IDisposable
         mode[7] = a.OthersCanWrite ? 'w' : '-';
         mode[8] = a.OthersCanExecute ? 'x' : '-';
         return new string(mode);
+    }
+
+
+    // --------------------------------------------------------- bulk jobs
+
+    /// <summary>Copies one regular file to a new path, preserving mode and mtime.</summary>
+    public long CopyFileNew(string sourcePath, string destPath, string stagingRelative,
+        Action<TransferProgress>? progress, CancellationToken ct)
+    {
+        var sourceRel = PathGuard.NormalizeRelative(sourcePath);
+        var destRel = NormalizeWritePath(destPath);
+        var stagingRel = NormalizeStaging(stagingRelative);
+
+        return Run(() =>
+        {
+            var source = Resolve(sourceRel);
+            if (source.IsSymlink)
+                throw new BridgeException($"源文件 '{sourceRel}' 是符号链接，复制操作拒绝跟随。");
+            if (!source.Attributes.IsRegularFile)
+                throw new BridgeException($"源路径 '{sourceRel}' 不是普通文件。");
+
+            var target = ResolveNewPath(destRel);
+            var staging = ResolveNewPath(stagingRel);
+            var temp = staging.RemotePath;
+            var total = source.Attributes.Size;
+            long copied = 0;
+
+            try
+            {
+                using (var input = _sftp.OpenRead(source.RemotePath))
+                using (var output = _sftp.OpenWrite(temp))
+                {
+                    var buffer = new byte[BridgeLimits.CopyBufferBytes];
+                    while (true)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        var read = input.Read(buffer, 0, buffer.Length);
+                        if (read <= 0) break;
+                        output.Write(buffer, 0, read);
+                        copied += read;
+                        if (copied > BridgeLimits.MaxJobBytes)
+                            throw new JobLimitException(
+                                $"复制超过单任务上限 {BridgeLimits.MaxJobBytes} 字节。");
+                        progress?.Invoke(new TransferProgress(copied, total, 0, null, sourceRel));
+                    }
+                }
+
+                _dirCache.Clear();
+                if (ListParent(target.ParentRemote).Any(f => f.Name == target.Name))
+                    throw new BridgeException($"路径已存在：'{destRel}'。复制不覆盖已有文件。");
+                _sftp.RenameFile(temp, target.RemotePath);
+                TrySetAttributes(target.RemotePath, source.Attributes);
+                _dirCache.Clear();
+                progress?.Invoke(new TransferProgress(copied, total, 1, 1, destRel));
+                return copied;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is not BridgeException)
+            {
+                throw new BridgeException($"复制失败：'{sourceRel}' -> '{destRel}'：{ex.Message}", ex);
+            }
+        }, ct);
+    }
+
+    /// <summary>
+    /// Recursively copies a directory into a new destination. The destination
+    /// must not exist. The copy is staged in <paramref name="stagingRelative"/>,
+    /// which the caller can clean later if this throws.
+    /// </summary>
+    public TransferStats CopyDirectoryNew(string sourcePath, string destPath,
+        string stagingRelative, Action<TransferProgress>? progress, CancellationToken ct)
+    {
+        var sourceRel = PathGuard.NormalizeRelative(sourcePath);
+        var destRel = NormalizeWritePath(destPath);
+        var stagingRel = NormalizeStaging(stagingRelative);
+
+        return Run(() =>
+        {
+            var source = Resolve(sourceRel);
+            if (source.IsSymlink)
+                throw new BridgeException($"源目录 '{sourceRel}' 是符号链接，复制操作拒绝跟随。");
+            if (!source.Attributes.IsDirectory)
+                throw new BridgeException($"源路径 '{sourceRel}' 不是目录。");
+            if (PathGuard.IsWithin(destRel, sourceRel))
+                throw new BridgeException("目标目录不能在源目录内部，否则会递归复制自己。");
+
+            _ = ResolveNewPath(destRel);
+            var stagingTarget = ResolveNewPath(stagingRel);
+
+            long totalBytes = 0;
+            var totalFiles = 0;
+            ScanTree(source.RemotePath, sourceRel, 0, ref totalBytes, ref totalFiles, ct);
+            progress?.Invoke(new TransferProgress(0, totalBytes, 0, totalFiles, sourceRel));
+
+            _sftp.CreateDirectory(stagingTarget.RemotePath);
+            _dirCache.Clear();
+            var staging = Resolve(stagingRel);
+            if (!staging.Attributes.IsDirectory) throw new BridgeException("staging 路径不是目录。");
+            var dest = ResolveNewPath(destRel);
+            long bytes = 0;
+            var files = 0;
+            try
+            {
+                CopyTree(source.RemotePath, staging.RemotePath, sourceRel, 0, ref bytes, ref files,
+                    totalBytes, totalFiles, progress, ct);
+                TrySetAttributes(staging.RemotePath, source.Attributes);
+                _dirCache.Clear();
+                if (ListParent(dest.ParentRemote).Any(f => f.Name == dest.Name))
+                    throw new BridgeException($"路径已存在：'{destRel}'。复制不覆盖已有目录。");
+                _sftp.RenameFile(staging.RemotePath, dest.RemotePath);
+                _dirCache.Clear();
+                progress?.Invoke(new TransferProgress(bytes, totalBytes, files, totalFiles, destRel));
+                return new TransferStats(bytes, totalBytes, files, totalFiles);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is not BridgeException)
+            {
+                throw new BridgeException($"复制目录失败：'{sourceRel}' -> '{destRel}'：{ex.Message}", ex);
+            }
+        }, ct);
+    }
+
+    private void ScanTree(string remote, string relative, int depth,
+        ref long bytes, ref int files, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (depth > BridgeLimits.MaxJobDepth)
+            throw new JobLimitException($"目录深度超过上限 {BridgeLimits.MaxJobDepth}。");
+
+        foreach (var entry in _sftp.ListDirectory(remote))
+        {
+            if (entry.Name is "." or "..") continue;
+            ct.ThrowIfCancellationRequested();
+            if (entry.IsSymbolicLink)
+                throw new BridgeException($"源目录中包含符号链接 '{relative}/{entry.Name}'，复制已拒绝。");
+
+            files++;
+            if (files > BridgeLimits.MaxJobFiles)
+                throw new JobLimitException($"文件/目录数量超过上限 {BridgeLimits.MaxJobFiles}。");
+
+            if (entry.IsDirectory)
+            {
+                ScanTree(remote.TrimEnd('/') + "/" + entry.Name, relative + "/" + entry.Name,
+                    depth + 1, ref bytes, ref files, ct);
+            }
+            else if (entry.Attributes.IsRegularFile)
+            {
+                bytes += entry.Attributes.Size;
+                if (bytes > BridgeLimits.MaxJobBytes)
+                    throw new JobLimitException($"总大小超过单任务上限 {BridgeLimits.MaxJobBytes} 字节。");
+            }
+            else
+            {
+                throw new JobUnsupportedException(
+                    $"源目录中包含不支持的文件类型：'{relative}/{entry.Name}'。");
+            }
+        }
+    }
+
+    private void CopyTree(string sourceRemote, string targetRemote, string relative, int depth,
+        ref long bytes, ref int files, long totalBytes, int totalFiles,
+        Action<TransferProgress>? progress, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        foreach (var entry in _sftp.ListDirectory(sourceRemote))
+        {
+            if (entry.Name is "." or "..") continue;
+            ct.ThrowIfCancellationRequested();
+            if (entry.IsSymbolicLink)
+                throw new BridgeException($"源目录中包含符号链接：'{relative}/{entry.Name}'。");
+
+            var childSource = sourceRemote.TrimEnd('/') + "/" + entry.Name;
+            var childTarget = targetRemote.TrimEnd('/') + "/" + entry.Name;
+            if (entry.IsDirectory)
+            {
+                _sftp.CreateDirectory(childTarget);
+                files++;
+                CopyTree(childSource, childTarget, relative + "/" + entry.Name, depth + 1,
+                    ref bytes, ref files, totalBytes, totalFiles, progress, ct);
+                TrySetAttributes(childTarget, entry.Attributes);
+            }
+            else if (entry.Attributes.IsRegularFile)
+            {
+                CopyRemoteFile(childSource, childTarget, entry.Attributes, relative + "/" + entry.Name,
+                    totalBytes, totalFiles, ref bytes, ref files, progress, ct);
+            }
+            else
+            {
+                throw new JobUnsupportedException(
+                    $"源目录中包含不支持的文件类型：'{relative}/{entry.Name}'。");
+            }
+        }
+    }
+
+    private void CopyRemoteFile(string sourceRemote, string targetRemote, SftpFileAttributes attributes,
+        string relative, long totalBytes, int totalFiles, ref long bytes, ref int files,
+        Action<TransferProgress>? progress, CancellationToken ct)
+    {
+        using (var input = _sftp.OpenRead(sourceRemote))
+        using (var output = _sftp.OpenWrite(targetRemote))
+        {
+            var buffer = new byte[BridgeLimits.CopyBufferBytes];
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                var read = input.Read(buffer, 0, buffer.Length);
+                if (read <= 0) break;
+                output.Write(buffer, 0, read);
+                bytes += read;
+                if (bytes > BridgeLimits.MaxJobBytes)
+                    throw new JobLimitException($"总大小超过单任务上限 {BridgeLimits.MaxJobBytes} 字节。");
+                progress?.Invoke(new TransferProgress(bytes, totalBytes, files, totalFiles, relative));
+            }
+        }
+        files++;
+        TrySetAttributes(targetRemote, attributes);
+    }
+
+    /// <summary>Creates a symlink under the access root; target must stay inside it.</summary>
+    public void CreateSymlink(string linkPath, string target)
+    {
+        var linkRel = NormalizeWritePath(linkPath);
+        var normalizedTarget = NormalizeSymlinkTarget(linkRel, target);
+
+        Run(() =>
+        {
+            var link = ResolveNewPath(linkRel);
+            var parentRel = linkRel.Contains('/') ? linkRel[..linkRel.LastIndexOf('/')] : ".";
+            var targetRel = PathGuard.NormalizeRelative(
+                parentRel == "." ? normalizedTarget : parentRel + "/" + normalizedTarget);
+            var resolvedTarget = Resolve(targetRel);
+            if (resolvedTarget.IsSymlink)
+                throw new BridgeException("symlink 目标本身是符号链接，已拒绝。");
+            _sftp.SymbolicLink(normalizedTarget, link.RemotePath);
+            _dirCache.Clear();
+            return true;
+        });
+    }
+
+    private static string NormalizeSymlinkTarget(string linkRel, string? target)
+    {
+        if (string.IsNullOrWhiteSpace(target))
+            throw new BridgeException("symlink 需要 target 参数。");
+        if (target.Length > PathGuard.MaxPathLength)
+            throw new BridgeException("symlink 目标过长。");
+        var normalized = target.Replace('\\', '/');
+        if (normalized.StartsWith('/') || normalized.Contains(':'))
+            throw new BridgeException("symlink 目标必须是根目录内的相对路径，不能是绝对路径。");
+        var parts = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0 || parts.Any(p => p == ".."))
+            throw new BridgeException("symlink 目标不能包含 '..'。");
+        // Resolve relative to the link's parent and require it to remain inside the root.
+        var linkParent = linkRel.Contains('/') ? linkRel[..linkRel.LastIndexOf('/')] : ".";
+        var resolved = PathGuard.NormalizeRelative(linkParent == "." ? string.Join('/', parts) : linkParent + "/" + string.Join('/', parts));
+        if (resolved == "." || PathGuard.Components(resolved).Count == 0)
+            throw new BridgeException("symlink 目标不能是根目录本身。");
+        return string.Join('/', parts);
+    }
+
+    private static string NormalizeStaging(string stagingRelative)
+    {
+        var relative = PathGuard.NormalizeRelative(stagingRelative);
+        var name = PathGuard.Components(relative).LastOrDefault() ?? "";
+        if (!name.StartsWith(".scibridge-staging-", StringComparison.Ordinal))
+            throw new BridgeException("staging 路径必须由 SciBridge 生成。");
+        return relative;
+    }
+
+    /// <summary>Deletes only a staging directory created by a job.</summary>
+    public void CleanupStaging(string stagingRelative)
+    {
+        var relative = NormalizeStaging(stagingRelative);
+        Run(() =>
+        {
+            var components = PathGuard.Components(relative);
+            var parentRel = components.Count <= 1 ? "." : string.Join('/', components.Take(components.Count - 1));
+            var name = components[^1];
+            try
+            {
+                var parent = Resolve(parentRel);
+                if (!ListParent(parent.RemotePath).Any(f => f.Name == name))
+                    return true; // Failure happened before staging was created.
+            }
+            catch (BridgeException)
+            {
+                return true; // Parent does not exist either; nothing to clean.
+            }
+
+            var staging = Resolve(relative);
+            if (staging.IsSymlink || !staging.Attributes.IsDirectory)
+                throw new BridgeException("staging 不是可清理的目录。");
+            DeleteTree(staging.RemotePath);
+            _dirCache.Clear();
+            return true;
+        });
+    }
+
+    private void DeleteTree(string remote)
+    {
+        foreach (var entry in _sftp.ListDirectory(remote))
+        {
+            if (entry.Name is "." or "..") continue;
+            var child = remote.TrimEnd('/') + "/" + entry.Name;
+            if (entry.IsDirectory && !entry.IsSymbolicLink) DeleteTree(child);
+            else _sftp.DeleteFile(child);
+        }
+        _sftp.DeleteDirectory(remote);
+    }
+
+
+    /// <summary>
+    /// Extracts a common archive into a staged destination directory. ZIP/TAR/GZ
+    /// try the forward-only reader; 7z uses the random-access archive API on a
+    /// local temporary copy. Staging is preserved if extraction fails.
+    /// </summary>
+    public TransferStats ExtractNew(string archivePath, string destPath, string stagingRelative,
+        Action<TransferProgress>? progress, CancellationToken ct)
+    {
+        var archiveRel = PathGuard.NormalizeRelative(archivePath);
+        var destRel = NormalizeWritePath(destPath);
+        var stagingRel = NormalizeStaging(stagingRelative);
+
+        return Run(() =>
+        {
+            var archive = Resolve(archiveRel);
+            if (archive.IsSymlink)
+                throw new BridgeException($"压缩包 '{archiveRel}' 是符号链接，解压操作拒绝跟随。");
+            if (!archive.Attributes.IsRegularFile)
+                throw new BridgeException($"压缩包 '{archiveRel}' 不是普通文件。");
+
+            _ = ResolveNewPath(destRel);
+            var stagingTarget = ResolveNewPath(stagingRel);
+            _sftp.CreateDirectory(stagingTarget.RemotePath);
+            _dirCache.Clear();
+            var staging = Resolve(stagingRel);
+
+            var ext = Path.GetExtension(archive.Name).ToLowerInvariant();
+            string? temp = null;
+            try
+            {
+                TransferStats stats;
+                if (ext == ".zip")
+                {
+                    temp = DownloadArchiveToTemp(archive, progress, ct);
+                    stats = ExtractZip(new FileStream(temp, FileMode.Open, FileAccess.Read, FileShare.Read),
+                        archive, stagingRel, progress, ct);
+                }
+                else if (ext == ".7z")
+                {
+                    temp = DownloadArchiveToTemp(archive, progress, ct);
+                    stats = ExtractWithArchive(new FileStream(temp, FileMode.Open, FileAccess.Read, FileShare.Read),
+                        archive, stagingRel, progress, ct);
+                }
+                else
+                {
+                    var seen = 0;
+                    try
+                    {
+                        using var input = _sftp.OpenRead(archive.RemotePath);
+                        stats = ExtractWithReader(input, archive, stagingRel, progress, ct,
+                            () => seen++);
+                    }
+                    catch (Exception ex) when (seen == 0 && ex is InvalidFormatException or IOException)
+                    {
+                        // The forward-only reader could not identify the format;
+                        // retry on a local copy with the random-access API.
+                        DeleteTree(stagingTarget.RemotePath);
+                        _sftp.CreateDirectory(stagingTarget.RemotePath);
+                        _dirCache.Clear();
+                        temp = DownloadArchiveToTemp(archive, progress, ct);
+                        stats = ExtractWithArchive(new FileStream(temp, FileMode.Open, FileAccess.Read, FileShare.Read),
+                            archive, stagingRel, progress, ct);
+                    }
+                }
+
+                _dirCache.Clear();
+                var dest = ResolveNewPath(destRel);
+                if (ListParent(dest.ParentRemote).Any(f => f.Name == dest.Name))
+                    throw new BridgeException($"路径已存在：'{destRel}'。解压不覆盖已有目录。");
+                _sftp.RenameFile(stagingTarget.RemotePath, dest.RemotePath);
+                _dirCache.Clear();
+                return stats;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is not BridgeException)
+            {
+                throw new BridgeException($"解压失败：'{archiveRel}'：{ex.Message}", ex);
+            }
+            finally
+            {
+                if (temp is not null)
+                {
+                    try { File.Delete(temp); } catch { /* best effort */ }
+                }
+            }
+        }, ct);
+    }
+
+    /// <summary>
+    /// ZIP is handled by System.IO.Compression so Unix symlink entries are
+    /// detected from external attributes (SharpCompress does not expose them).
+    /// </summary>
+    private TransferStats ExtractZip(Stream input, Resolved archive, string stagingRel,
+        Action<TransferProgress>? progress, CancellationToken ct)
+    {
+        using var zipStream = input;
+        ZipArchive zip;
+        try { zip = new ZipArchive(zipStream, ZipArchiveMode.Read, leaveOpen: false); }
+        catch (InvalidDataException ex)
+        {
+            throw new JobUnsupportedException("ZIP 格式无效或不被支持：" + ex.Message);
+        }
+        using (zip)
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var dirs = new List<(string Remote, DateTime? Mtime, int Mode)>();
+            long bytes = 0;
+            long validatedBytes = 0;
+            var files = 0;
+            var validatedFiles = 0;
+
+            foreach (var entry in zip.Entries)
+            {
+                ct.ThrowIfCancellationRequested();
+                var isDirectory = entry.Name.Length == 0 || entry.FullName.EndsWith("/", StringComparison.Ordinal);
+                var unixMode = (entry.ExternalAttributes >> 16) & 0xFFFF;
+                if ((unixMode & 0xF000) == 0xA000)
+                    throw new BridgeException($"压缩包包含符号链接条目：'{entry.FullName}'，已拒绝。");
+
+                var safe = SafeZipPath(entry.FullName, archive.Name, seen,
+                    ref validatedFiles, ref validatedBytes, isDirectory,
+                    isDirectory ? 0 : entry.Length, ct);
+                if (safe is null) continue;
+
+                var target = stagingRel == "." ? safe : stagingRel + "/" + safe;
+                var remote = PathGuard.Combine(Root, target);
+                if (isDirectory)
+                {
+                    EnsureParent(remote, stagingRel);
+                    if (!DirectoryExists(remote)) _sftp.CreateDirectory(remote);
+                    dirs.Add((remote, entry.LastWriteTime.UtcDateTime, unixMode));
+                    continue;
+                }
+
+                EnsureParent(remote, stagingRel);
+                using var entryStream = entry.Open();
+                using (var output = _sftp.OpenWrite(remote))
+                {
+                    var buffer = new byte[BridgeLimits.CopyBufferBytes];
+                    while (true)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        var read = entryStream.Read(buffer, 0, buffer.Length);
+                        if (read <= 0) break;
+                        output.Write(buffer, 0, read);
+                        bytes += read;
+                        if (bytes > BridgeLimits.MaxJobBytes)
+                            throw new JobLimitException($"解压后总大小超过上限 {BridgeLimits.MaxJobBytes} 字节。");
+                        progress?.Invoke(new TransferProgress(bytes, null, files, null, safe));
+                    }
+                }
+                TrySetMtime(remote, entry.LastWriteTime.UtcDateTime);
+                TrySetMode(remote, unixMode);
+                files++;
+            }
+
+            foreach (var (remote, mtime, mode) in dirs.AsEnumerable().Reverse())
+            {
+                TrySetMtime(remote, mtime);
+                TrySetMode(remote, mode);
+            }
+            progress?.Invoke(new TransferProgress(bytes, bytes, files, files, archive.Name));
+            return new TransferStats(bytes, bytes, files, files);
+        }
+    }
+
+    private static string? SafeZipPath(string raw, string archiveName, HashSet<string> seen,
+        ref int files, ref long bytes, bool isDirectory, long size, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        raw = (raw ?? "").Replace('\\', '/');
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        if (raw.StartsWith('/') || raw.Contains(':') || raw.Contains('\0'))
+            throw new BridgeException($"压缩包条目包含非法路径：'{raw}'。");
+        var parts = new List<string>();
+        foreach (var part in raw.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (part == ".") continue;
+            if (part == "..") throw new BridgeException($"压缩包条目越界：'{raw}'。");
+            parts.Add(part);
+        }
+        if (parts.Count == 0) return null;
+        if (parts.Count > BridgeLimits.MaxJobDepth)
+            throw new JobLimitException($"压缩包条目路径深度超过上限 {BridgeLimits.MaxJobDepth}。");
+        var safe = string.Join('/', parts);
+        if (!seen.Add(safe))
+            throw new BridgeException($"压缩包包含重复条目：'{safe}'。");
+        files++;
+        if (files > BridgeLimits.MaxJobFiles)
+            throw new JobLimitException($"压缩包条目数量超过上限 {BridgeLimits.MaxJobFiles}。");
+        if (!isDirectory)
+        {
+            if (size < 0) throw new BridgeException($"压缩包条目大小无效：'{safe}'。");
+            bytes += size;
+            if (bytes > BridgeLimits.MaxJobBytes)
+                throw new JobLimitException($"解压后总大小超过上限 {BridgeLimits.MaxJobBytes} 字节。");
+        }
+        return safe;
+    }
+
+    private string DownloadArchiveToTemp(Resolved archive, Action<TransferProgress>? progress,
+        CancellationToken ct)
+    {
+        Directory.CreateDirectory(AppPaths.TempDir);
+        var path = Path.Combine(AppPaths.TempDir, ".scibridge-archive-" + Guid.NewGuid().ToString("N"));
+        using var input = _sftp.OpenRead(archive.RemotePath);
+        using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+            BridgeLimits.CopyBufferBytes);
+        var buffer = new byte[BridgeLimits.CopyBufferBytes];
+        long total = archive.Attributes.Size;
+        long copied = 0;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            var read = input.Read(buffer, 0, buffer.Length);
+            if (read <= 0) break;
+            output.Write(buffer, 0, read);
+            copied += read;
+            progress?.Invoke(new TransferProgress(copied, total, 0, null, "下载压缩包"));
+        }
+        progress?.Invoke(new TransferProgress(copied, total, 0, null, "压缩包已下载，准备解压"));
+        return path;
+    }
+
+    private TransferStats ExtractWithReader(Stream input, Resolved archive, string stagingRel,
+        Action<TransferProgress>? progress, CancellationToken ct, Action onEntry)
+    {
+        using var reader = ReaderFactory.Open(input, new ReaderOptions());
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var dirs = new List<(string Remote, DateTime? Mtime)>();
+        long bytes = 0;
+        var files = 0;
+        long validatedBytes = 0;
+        var validatedFiles = 0;
+
+        while (reader.MoveToNextEntry())
+        {
+            ct.ThrowIfCancellationRequested();
+            onEntry();
+            var entry = reader.Entry;
+            if (IsMetadataEntry(entry)) continue;
+            var safe = ValidateArchiveEntry(entry, archive.Name, seen,
+                ref validatedFiles, ref validatedBytes, ct);
+            if (safe is null) continue;
+
+            var target = stagingRel == "." ? safe : stagingRel + "/" + safe;
+            var remote = PathGuard.Combine(Root, target);
+            if (entry.IsDirectory)
+            {
+                EnsureParent(remote, stagingRel);
+                if (!DirectoryExists(remote)) _sftp.CreateDirectory(remote);
+                dirs.Add((remote, entry.LastModifiedTime));
+                continue;
+            }
+
+            EnsureParent(remote, stagingRel);
+            using var entryStream = reader.OpenEntryStream();
+            using (var output = _sftp.OpenWrite(remote))
+            {
+                var buffer = new byte[BridgeLimits.CopyBufferBytes];
+                while (true)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var read = entryStream.Read(buffer, 0, buffer.Length);
+                    if (read <= 0) break;
+                    output.Write(buffer, 0, read);
+                    bytes += read;
+                    if (bytes > BridgeLimits.MaxJobBytes)
+                        throw new JobLimitException($"解压后总大小超过上限 {BridgeLimits.MaxJobBytes} 字节。");
+                    progress?.Invoke(new TransferProgress(bytes, null, files, null, safe));
+                }
+            }
+            TrySetMtime(remote, entry.LastModifiedTime);
+            files++;
+        }
+
+        foreach (var (remote, mtime) in dirs.AsEnumerable().Reverse())
+            TrySetMtime(remote, mtime);
+        progress?.Invoke(new TransferProgress(bytes, bytes, files, files, archive.Name));
+        return new TransferStats(bytes, bytes, files, files);
+    }
+
+    private TransferStats ExtractWithArchive(Stream input, Resolved archive, string stagingRel,
+        Action<TransferProgress>? progress, CancellationToken ct)
+    {
+        using var archiveStream = input;
+        using var container = ArchiveFactory.Open(archiveStream, new ReaderOptions());
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var dirs = new List<(string Remote, DateTime? Mtime)>();
+        long bytes = 0;
+        var files = 0;
+        long validatedBytes = 0;
+        var validatedFiles = 0;
+
+        foreach (var entry in container.Entries)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (IsMetadataEntry(entry)) continue;
+            var safe = ValidateArchiveEntry(entry, archive.Name, seen,
+                ref validatedFiles, ref validatedBytes, ct);
+            if (safe is null) continue;
+
+            var target = stagingRel == "." ? safe : stagingRel + "/" + safe;
+            var remote = PathGuard.Combine(Root, target);
+            if (entry.IsDirectory)
+            {
+                EnsureParent(remote, stagingRel);
+                if (!DirectoryExists(remote)) _sftp.CreateDirectory(remote);
+                dirs.Add((remote, entry.LastModifiedTime));
+                continue;
+            }
+
+            EnsureParent(remote, stagingRel);
+            using var entryStream = entry.OpenEntryStream();
+            using (var output = _sftp.OpenWrite(remote))
+            {
+                var buffer = new byte[BridgeLimits.CopyBufferBytes];
+                while (true)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var read = entryStream.Read(buffer, 0, buffer.Length);
+                    if (read <= 0) break;
+                    output.Write(buffer, 0, read);
+                    bytes += read;
+                    if (bytes > BridgeLimits.MaxJobBytes)
+                        throw new JobLimitException($"解压后总大小超过上限 {BridgeLimits.MaxJobBytes} 字节。");
+                    progress?.Invoke(new TransferProgress(bytes, null, files, null, safe));
+                }
+            }
+            TrySetMtime(remote, entry.LastModifiedTime);
+            files++;
+        }
+
+        foreach (var (remote, mtime) in dirs.AsEnumerable().Reverse())
+            TrySetMtime(remote, mtime);
+        progress?.Invoke(new TransferProgress(bytes, bytes, files, files, archive.Name));
+        return new TransferStats(bytes, bytes, files, files);
+    }
+
+    private static bool IsMetadataEntry(IEntry entry)
+        => entry.Key is "@PaxHeader" or "@LongLink" or "@GlobalHeader";
+
+    private static string? ValidateArchiveEntry(IEntry entry, string archiveName, HashSet<string> seen,
+        ref int files, ref long bytes, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (IsMetadataEntry(entry))
+            return null;
+        if (!string.IsNullOrEmpty(entry.LinkTarget))
+            throw new BridgeException($"压缩包包含符号链接条目：'{entry.Key}'，已拒绝。");
+        if (entry.IsEncrypted)
+            throw new JobUnsupportedException("不支持加密压缩包。");
+
+        var raw = entry.Key ?? "";
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            if (entry.IsDirectory) return null;
+            raw = FallbackArchiveName(archiveName);
+        }
+        raw = raw.Replace('\\', '/');
+        if (raw.StartsWith('/') || raw.Contains(':') || raw.Contains('\0'))
+            throw new BridgeException($"压缩包条目包含非法路径：'{entry.Key}'。");
+
+        var parts = new List<string>();
+        foreach (var part in raw.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (part == ".") continue;
+            if (part == "..") throw new BridgeException($"压缩包条目越界：'{entry.Key}'。");
+            parts.Add(part);
+        }
+        if (parts.Count == 0) return null;
+        if (parts.Count > BridgeLimits.MaxJobDepth)
+            throw new JobLimitException($"压缩包条目路径深度超过上限 {BridgeLimits.MaxJobDepth}。");
+        var safe = string.Join('/', parts);
+        if (safe.StartsWith("@PaxHeader", StringComparison.Ordinal) ||
+            safe.StartsWith("@LongLink", StringComparison.Ordinal) ||
+            safe.StartsWith("@GlobalHeader", StringComparison.Ordinal))
+            return null;
+        if (!seen.Add(safe))
+            throw new BridgeException($"压缩包包含重复条目：'{safe}'。");
+
+        files++;
+        if (files > BridgeLimits.MaxJobFiles)
+            throw new JobLimitException($"压缩包条目数量超过上限 {BridgeLimits.MaxJobFiles}。");
+        if (!entry.IsDirectory)
+        {
+            if (entry.Size < 0) throw new BridgeException($"压缩包条目大小无效：'{safe}'。");
+            bytes += entry.Size;
+            if (bytes > BridgeLimits.MaxJobBytes)
+                throw new JobLimitException($"解压后总大小超过上限 {BridgeLimits.MaxJobBytes} 字节。");
+        }
+        return safe;
+    }
+
+    private static string FallbackArchiveName(string archiveName)
+    {
+        var name = Path.GetFileName(archiveName);
+        foreach (var suffix in new[] { ".tar.gz", ".tgz", ".gz", ".7z", ".zip", ".rar", ".tar" })
+        {
+            if (name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            {
+                var trimmed = name[..^suffix.Length];
+                return string.IsNullOrWhiteSpace(trimmed) ? "extracted" : trimmed;
+            }
+        }
+        return "extracted";
+    }
+
+    private void EnsureParent(string remote, string stagingRel)
+    {
+        var stagingRemote = PathGuard.Combine(Root, stagingRel);
+        var prefix = stagingRemote.TrimEnd('/') + "/";
+        if (!remote.StartsWith(prefix, StringComparison.Ordinal))
+            throw new BridgeException("解压条目越出了 staging 目录。");
+        var relative = remote[prefix.Length..];
+        var slash = relative.LastIndexOf('/');
+        if (slash <= 0) return;
+        var current = stagingRemote;
+        foreach (var part in relative[..slash].Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            current += "/" + part;
+            if (!DirectoryExists(current)) _sftp.CreateDirectory(current);
+        }
+    }
+
+    private bool DirectoryExists(string remote)
+    {
+        try { return _sftp.GetAttributes(remote).IsDirectory; }
+        catch { return false; }
+    }
+
+    private void TrySetMode(string remote, int unixMode)
+    {
+        if ((unixMode & 0xF000) == 0) return; // no Unix mode in this archive entry
+        try
+        {
+            short mode = 0;
+            if ((unixMode & 0x100) != 0) mode += 400;
+            if ((unixMode & 0x080) != 0) mode += 200;
+            if ((unixMode & 0x040) != 0) mode += 100;
+            if ((unixMode & 0x020) != 0) mode += 40;
+            if ((unixMode & 0x010) != 0) mode += 20;
+            if ((unixMode & 0x008) != 0) mode += 10;
+            if ((unixMode & 0x004) != 0) mode += 4;
+            if ((unixMode & 0x002) != 0) mode += 2;
+            if ((unixMode & 0x001) != 0) mode += 1;
+            _sftp.ChangePermissions(remote, mode);
+        }
+        catch (Exception ex) { Log.Write("set archive mode failed: " + ex.Message); }
+    }
+
+    private void TrySetMtime(string remote, DateTime? mtime)
+    {
+        if (mtime is null) return;
+        try { _sftp.SetLastWriteTimeUtc(remote, mtime.Value.ToUniversalTime()); }
+        catch (Exception ex) { Log.Write("set mtime failed: " + ex.Message); }
+    }
+
+    private void TrySetAttributes(string remote, SftpFileAttributes attributes)
+    {
+        try
+        {
+            // SSH.NET's ChangePermissions treats the short as decimal digits of
+            // an octal mode (e.g. 640), not as the bit value 0o640.
+            short mode = 0;
+            if (attributes.OwnerCanRead) mode += 400;
+            if (attributes.OwnerCanWrite) mode += 200;
+            if (attributes.OwnerCanExecute) mode += 100;
+            if (attributes.GroupCanRead) mode += 40;
+            if (attributes.GroupCanWrite) mode += 20;
+            if (attributes.GroupCanExecute) mode += 10;
+            if (attributes.OthersCanRead) mode += 4;
+            if (attributes.OthersCanWrite) mode += 2;
+            if (attributes.OthersCanExecute) mode += 1;
+            _sftp.ChangePermissions(remote, mode);
+            _sftp.SetLastAccessTimeUtc(remote, attributes.LastAccessTimeUtc);
+            _sftp.SetLastWriteTimeUtc(remote, attributes.LastWriteTimeUtc);
+        }
+        catch (Exception ex) { Log.Write("set attributes failed: " + ex.Message); }
     }
 
     public void Dispose()

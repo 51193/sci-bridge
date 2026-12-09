@@ -14,6 +14,7 @@ public sealed record BridgeRequest(
 public abstract record BridgeResult
 {
     public sealed record Payload(object Dto) : BridgeResult;
+    public sealed record Accepted(object Dto) : BridgeResult;
     public sealed record Raw(ReadResult Data, bool AsBase64, bool AsText) : BridgeResult;
     public sealed record Failure(string Message) : BridgeResult;
 }
@@ -31,6 +32,7 @@ public sealed class BridgeService
     private readonly RemoteFs _fs;
     private readonly SessionInfo _session;
     private readonly AuditLog _audit;
+    private readonly JobManager _jobs;
     private readonly SemaphoreSlim _concurrency = new(4, 4);
 
     public BridgeService(RemoteFs fs, SessionInfo session, AuditLog audit)
@@ -38,11 +40,16 @@ public sealed class BridgeService
         _fs = fs;
         _session = session;
         _audit = audit;
+        _jobs = new JobManager(fs, audit);
     }
 
     public RemoteFs FileSystem => _fs;
     public bool CanUpload => _session.AllowUpload;
     public bool CanMkdir => _session.AllowMkdir;
+    public bool CanCopyFile => _session.AllowCopyFile;
+    public bool CanCopyDirectory => _session.AllowCopyDirectory;
+    public bool CanExtract => _session.AllowExtract;
+    public bool CanSymlink => _session.AllowSymlink;
 
     public BridgeResult Execute(BridgeRequest request)
     {
@@ -148,6 +155,115 @@ public sealed class BridgeService
         }
     }
 
+
+    // ------------------------------------------------------------- jobs
+
+    public BridgeResult StartCopyFile(string from, string to)
+    {
+        if (!CanCopyFile) return Reject("copy-file", from, "复制文件未开启。");
+        string staging;
+        try { staging = StagingFor(to); }
+        catch (BridgeException ex) { return Reject("copy-file", from, ex.Message); }
+        return _jobs.Start("copy-file", from, to, staging, (ct, report) =>
+        {
+            var bytes = _fs.CopyFileNew(from, to, staging,
+                p => report.Report(ToJobProgress(p)), ct);
+            return new JobOutcome { Bytes = bytes, TotalBytes = bytes, Files = 1, TotalFiles = 1 };
+        });
+    }
+
+    public BridgeResult StartCopyDirectory(string from, string to)
+    {
+        if (!CanCopyDirectory) return Reject("copy-dir", from, "复制文件夹未开启。");
+        string staging;
+        try { staging = StagingFor(to); }
+        catch (BridgeException ex) { return Reject("copy-dir", from, ex.Message); }
+        return _jobs.Start("copy-dir", from, to, staging, (ct, report) =>
+        {
+            var stats = _fs.CopyDirectoryNew(from, to, staging,
+                p => report.Report(ToJobProgress(p)), ct);
+            return new JobOutcome
+            {
+                Bytes = stats.Bytes, TotalBytes = stats.TotalBytes,
+                Files = stats.Files, TotalFiles = stats.TotalFiles,
+            };
+        });
+    }
+
+    public BridgeResult StartExtract(string path, string dest)
+    {
+        if (!CanExtract) return Reject("extract", path, "解压未开启。");
+        string staging;
+        try { staging = StagingFor(dest); }
+        catch (BridgeException ex) { return Reject("extract", path, ex.Message); }
+        return _jobs.Start("extract", path, dest, staging, (ct, report) =>
+        {
+            var stats = _fs.ExtractNew(path, dest, staging,
+                p => report.Report(ToJobProgress(p)), ct);
+            return new JobOutcome
+            {
+                Bytes = stats.Bytes, TotalBytes = stats.TotalBytes,
+                Files = stats.Files, TotalFiles = stats.TotalFiles,
+            };
+        });
+    }
+
+    public BridgeResult CreateSymlink(string path, string target)
+    {
+        if (!CanSymlink) return Reject("symlink", path, "创建符号链接未开启。");
+        try
+        {
+            _fs.CreateSymlink(path, target);
+            _audit.Write("symlink", path, "ok target=" + target);
+            return new BridgeResult.Payload(new WriteDto
+            {
+                Operation = "symlink", Path = path, Bytes = 0,
+            });
+        }
+        catch (BridgeException ex)
+        {
+            _audit.Write("symlink", path, "error=" + ex.Message);
+            return new BridgeResult.Failure(ex.Message);
+        }
+        catch (Exception ex)
+        {
+            Log.Write($"symlink path={path} failed: {ex}");
+            var message = FriendlyFailure(ex);
+            _audit.Write("symlink", path, "error=" + message);
+            return new BridgeResult.Failure(message);
+        }
+    }
+
+    public BridgeResult GetJob(string id)
+        => _jobs.Get(id) is { } dto
+            ? new BridgeResult.Payload(dto)
+            : new BridgeResult.Failure($"找不到任务 '{id}'。");
+
+    public BridgeResult ListJobs() => new BridgeResult.Payload(_jobs.List());
+
+    public BridgeResult CancelJob(string id) => _jobs.Cancel(id);
+
+    public BridgeResult CleanupJob(string id) => _jobs.Cleanup(id);
+
+    private static JobProgress ToJobProgress(TransferProgress p) => new()
+    {
+        Bytes = p.Bytes, TotalBytes = p.TotalBytes,
+        Files = p.Files, TotalFiles = p.TotalFiles, Current = p.Current,
+    };
+
+    private static string StagingFor(string destination)
+    {
+        var relative = PathGuard.NormalizeRelative(destination);
+        var components = PathGuard.Components(relative);
+        if (components.Count == 0) throw new BridgeException("目标不能是根目录。");
+        var parent = components.Count == 1
+            ? "."
+            : string.Join('/', components.Take(components.Count - 1));
+        var name = ".scibridge-staging-" +
+            Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(6)).ToLowerInvariant();
+        return parent == "." ? name : parent + "/" + name;
+    }
+
     private BridgeResult Reject(string operation, string path, string message)
     {
         _audit.Write(operation, path, "error=" + message);
@@ -159,6 +275,11 @@ public sealed class BridgeService
         foreach (var op in ReadOperationNames) yield return op;
         if (CanUpload) yield return "upload";
         if (CanMkdir) yield return "mkdir";
+        if (CanCopyFile) yield return "copy-file";
+        if (CanCopyDirectory) yield return "copy-dir";
+        if (CanExtract) yield return "extract";
+        if (CanSymlink) yield return "symlink";
+        yield return "job";
     }
 
     private static string AuditTarget(BridgeRequest request)
@@ -197,6 +318,10 @@ public sealed class BridgeService
         var writeOperations = new List<string>();
         if (_session.AllowUpload) writeOperations.Add("upload");
         if (_session.AllowMkdir) writeOperations.Add("mkdir");
+        if (_session.AllowCopyFile) writeOperations.Add("copy-file");
+        if (_session.AllowCopyDirectory) writeOperations.Add("copy-dir");
+        if (_session.AllowExtract) writeOperations.Add("extract");
+        if (_session.AllowSymlink) writeOperations.Add("symlink");
 
         return new HealthDto
         {
@@ -211,6 +336,10 @@ public sealed class BridgeService
             AllowSymlinks = _fs.AllowSymlinks,
             AllowUpload = _session.AllowUpload,
             AllowMkdir = _session.AllowMkdir,
+            AllowCopyFile = _session.AllowCopyFile,
+            AllowCopyDirectory = _session.AllowCopyDirectory,
+            AllowExtract = _session.AllowExtract,
+            AllowSymlink = _session.AllowSymlink,
             Operations = ReadOperationNames.ToList(),
             WriteOperations = writeOperations,
         };
@@ -227,5 +356,9 @@ public sealed class BridgeService
         _ => ex.Message,
     };
 
-    public void Dispose() => _concurrency.Dispose();
+    public void Dispose()
+    {
+        _jobs.Dispose();
+        _concurrency.Dispose();
+    }
 }

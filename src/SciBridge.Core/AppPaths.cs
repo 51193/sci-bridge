@@ -14,6 +14,10 @@ public static class AppPaths
     public static string LogFile => Path.Combine(DataDir, "scibridge.log");
     /// <summary>One timestamped audit file per bridge session.</summary>
     public static string AuditDir => Path.Combine(DataDir, "audit");
+    /// <summary>Failed/interrupted job manifests kept for agent cleanup.</summary>
+    public static string JobsDir => Path.Combine(DataDir, "jobs");
+    /// <summary>Local scratch space for formats that need random access.</summary>
+    public static string TempDir => Path.Combine(DataDir, "temp");
 
     private static string ResolveDataDir()
     {

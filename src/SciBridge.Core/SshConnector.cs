@@ -14,7 +14,11 @@ public sealed record ConnectRequest(
     bool AllowSymlinks,
     bool AllowUpload = false,
     bool AllowMkdir = false,
-    int TimeoutSeconds = 20);
+    int TimeoutSeconds = 20,
+    bool AllowCopyFile = false,
+    bool AllowCopyDirectory = false,
+    bool AllowExtract = false,
+    bool AllowSymlink = false);
 
 public enum HostKeyDecision
 {

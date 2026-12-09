@@ -8,16 +8,16 @@ namespace SciBridge;
 
 /// <summary>
 /// A deliberately small HTTP/1.1 server bound to 127.0.0.1 only.
-/// GET serves reads; PUT /upload and POST /mkdir exist only when the user
-/// explicitly enabled those write capabilities for this session.
+/// GET serves reads and job status; PUT /upload and POST write operations exist
+/// only when the user explicitly enabled those capabilities for this session.
 /// HttpListener is avoided on purpose: it needs an http.sys URL reservation
 /// (administrator rights) on Windows, which would wreck one-click deployment.
 /// </summary>
 public sealed class HttpBridgeServer : IDisposable
 {
     private const int MaxHeaderBytes = 16 * 1024;
-    /// <summary>Naive upload cap; large datasets are intentionally out of scope.</summary>
-    public const long MaxUploadBytes = 2L * 1024 * 1024 * 1024;
+    /// <summary>Streaming upload cap; bodies are never buffered in memory.</summary>
+    public const long MaxUploadBytes = BridgeLimits.MaxUploadBytes;
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = false };
 
     private readonly TcpListener _listener;
@@ -66,9 +66,9 @@ public sealed class HttpBridgeServer : IDisposable
             {
                 client.NoDelay = true;
                 using var stream = client.GetStream();
-                // Uploads are capped at 2 GiB and streamed to SFTP; keep the
+                // Uploads are capped at 50 GiB and streamed to SFTP; keep the
                 // request alive long enough for a slow but legitimate link.
-                using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(30));
+                using var timeout = new CancellationTokenSource(TimeSpan.FromHours(4));
                 var ct = timeout.Token;
 
                 var head = await ReadHeadAsync(stream, ct).ConfigureAwait(false);
@@ -138,6 +138,85 @@ public sealed class HttpBridgeServer : IDisposable
                 var operation = segments[1].ToLowerInvariant();
                 var path = query.GetValueOrDefault("path", ".");
                 var format = query.GetValueOrDefault("format", operation == "read" ? "raw" : "text");
+
+                // Long-running bulk operations and job control.
+                if (operation == "job")
+                {
+                    var jobId = segments.Length >= 3 ? segments[2] : "";
+                    if (method == "GET")
+                    {
+                        var jobResult = _service.GetJob(jobId);
+                        await RespondAsync(stream, jobResult,
+                            new BridgeRequest("job", Format: "json"), ct).ConfigureAwait(false);
+                        return;
+                    }
+                    if (method == "POST" && segments.Length >= 4)
+                    {
+                        var action = segments[3].ToLowerInvariant();
+                        var actionResult = action switch
+                        {
+                            "cancel" => _service.CancelJob(jobId),
+                            "cleanup" => _service.CleanupJob(jobId),
+                            _ => new BridgeResult.Failure("job 只支持 cancel 或 cleanup。"),
+                        };
+                        await RespondAsync(stream, actionResult,
+                            new BridgeRequest("job", Format: "json"), ct).ConfigureAwait(false);
+                        return;
+                    }
+                    await WriteAsync(stream, 405, "text/plain; charset=utf-8",
+                        Encoding.UTF8.GetBytes("error: job 使用 GET，cancel/cleanup 使用 POST。\n"), ct)
+                        .ConfigureAwait(false);
+                    return;
+                }
+
+                if (operation == "jobs" && method == "GET")
+                {
+                    await RespondAsync(stream, _service.ListJobs(),
+                        new BridgeRequest("jobs", Format: "json"), ct).ConfigureAwait(false);
+                    return;
+                }
+
+                if (method == "POST" && operation is "copy-file" or "copy-dir" or "extract" or "symlink")
+                {
+                    if (headers.TryGetValue("Content-Length", out var postLength) &&
+                        long.TryParse(postLength, out var postBytes) && postBytes > 0)
+                    {
+                        await WriteAsync(stream, 400, "text/plain; charset=utf-8",
+                            Encoding.UTF8.GetBytes("error: 该操作不接受请求体，参数放在查询字符串中。\n"), ct)
+                            .ConfigureAwait(false);
+                        return;
+                    }
+
+                    BridgeResult bulkResult;
+                    if (operation == "copy-file")
+                    {
+                        bulkResult = _service.StartCopyFile(
+                            query.GetValueOrDefault("from", ""),
+                            query.GetValueOrDefault("to", ""));
+                    }
+                    else if (operation == "copy-dir")
+                    {
+                        bulkResult = _service.StartCopyDirectory(
+                            query.GetValueOrDefault("from", ""),
+                            query.GetValueOrDefault("to", ""));
+                    }
+                    else if (operation == "extract")
+                    {
+                        bulkResult = _service.StartExtract(
+                            query.GetValueOrDefault("path", ""),
+                            query.GetValueOrDefault("dest", ""));
+                    }
+                    else
+                    {
+                        bulkResult = _service.CreateSymlink(
+                            query.GetValueOrDefault("path", ""),
+                            query.GetValueOrDefault("target", ""));
+                    }
+
+                    await RespondAsync(stream, bulkResult,
+                        new BridgeRequest(operation, Format: "json"), ct).ConfigureAwait(false);
+                    return;
+                }
 
                 if (method == "PUT")
                 {
@@ -284,6 +363,12 @@ public sealed class HttpBridgeServer : IDisposable
                 }
                 return;
 
+            case BridgeResult.Accepted accepted:
+                await WriteAsync(stream, 202, "application/json; charset=utf-8",
+                    JsonSerializer.SerializeToUtf8Bytes(accepted.Dto, JsonOptions), ct)
+                    .ConfigureAwait(false);
+                return;
+
             case BridgeResult.Payload payload:
                 if (payload.Dto is HealthDto health) health.Transport = "http-loopback";
 
@@ -336,6 +421,7 @@ public sealed class HttpBridgeServer : IDisposable
     private static string ReasonPhrase(int status) => status switch
     {
         200 => "OK",
+        202 => "Accepted",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",

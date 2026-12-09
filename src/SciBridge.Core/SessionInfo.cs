@@ -8,7 +8,7 @@ namespace SciBridge;
 /// session file for a sandbox to read (or for an agent to discover).
 ///
 /// The token is a capability limited to this machine's loopback interface, to
-/// read-only operations, and to the lifetime of the bridge process.
+/// the operations enabled for this session, and to the lifetime of the bridge process.
 /// </summary>
 public sealed class SessionInfo
 {
@@ -31,6 +31,10 @@ public sealed class SessionInfo
     public bool AllowUpload { get; set; }
     /// <summary>Create directories.</summary>
     public bool AllowMkdir { get; set; }
+    public bool AllowCopyFile { get; set; }
+    public bool AllowCopyDirectory { get; set; }
+    public bool AllowExtract { get; set; }
+    public bool AllowSymlink { get; set; }
 
     private static readonly JsonSerializerOptions Options = new()
     {

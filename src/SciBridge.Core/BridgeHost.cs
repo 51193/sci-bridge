@@ -3,7 +3,7 @@ using System.Security.Cryptography;
 namespace SciBridge;
 
 /// <summary>
-/// Owns one live read-only bridge: the loopback HTTP server plus the session
+/// Owns one live bridge: the loopback HTTP server plus the session
 /// descriptor shared with the GUI (and with the optional self-test).
 /// There is deliberately no second transport and no on-disk session file.
 /// </summary>
@@ -23,7 +23,9 @@ public sealed class BridgeHost : IDisposable
     public SessionInfo Session { get; }
 
     public static BridgeHost Start(RemoteFs fs, string host, int port, string user,
-        bool allowUpload = false, bool allowMkdir = false)
+        bool allowUpload = false, bool allowMkdir = false,
+        bool allowCopyFile = false, bool allowCopyDirectory = false,
+        bool allowExtract = false, bool allowSymlink = false)
     {
         var token = NewToken();
         var session = new SessionInfo
@@ -40,6 +42,10 @@ public sealed class BridgeHost : IDisposable
             AllowSymlinks = fs.AllowSymlinks,
             AllowUpload = allowUpload,
             AllowMkdir = allowMkdir,
+            AllowCopyFile = allowCopyFile,
+            AllowCopyDirectory = allowCopyDirectory,
+            AllowExtract = allowExtract,
+            AllowSymlink = allowSymlink,
         };
 
         var audit = new AuditLog(session);
