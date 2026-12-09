@@ -62,34 +62,55 @@ public static class HandoffText
         if (canWrite)
         {
             sb.AppendLine();
-            sb.AppendLine("写操作（仅在用户已勾选写权限时可用；单次上传上限 50 GiB）：");
+            sb.AppendLine("写操作（仅在用户已勾选写权限时可用；单次上传/单任务上限 50 GiB，最多 50,000 条目）：");
             if (session.AllowUpload)
             {
                 sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body -T \"<本机文件>\" \"{baseUrl}upload?path=<服务器上的新文件路径>\"");
-                sb.AppendLine("  上传只允许新文件；如果目标已存在会失败，绝不覆盖。");
+                sb.AppendLine("  上传只允许新文件；目标已存在会失败，绝不覆盖。路径含空格/中文时先做 URL 编码。");
             }
             if (session.AllowMkdir)
             {
-                sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body -X POST \"{baseUrl}mkdir?path=<新目录>\"");
+                sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body -G -X POST --data-urlencode \"path=<新目录>\" \"{baseUrl}mkdir\"");
                 sb.AppendLine("  只能创建一级新目录，父目录必须已存在。");
             }
             if (session.AllowCopyFile)
-                sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body -X POST \"{baseUrl}copy-file?from=<源文件>&to=<新文件>\"");
+            {
+                sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body -G -X POST --data-urlencode \"from=<源文件>\" --data-urlencode \"to=<新文件>\" \"{baseUrl}copy-file\"");
+                sb.AppendLine("  copy-file 复制单个文件到新路径；保留 mode/mtime；源不能是符号链接；不覆盖。");
+            }
             if (session.AllowCopyDirectory)
-                sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body -X POST \"{baseUrl}copy-dir?from=<源目录>&to=<新目录>\"");
+            {
+                sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body -G -X POST --data-urlencode \"from=<源目录>\" --data-urlencode \"to=<新目录>\" \"{baseUrl}copy-dir\"");
+                sb.AppendLine("  copy-dir 递归复制；目标不能在源目录内；源内符号链接拒绝；深度 ≤64；不覆盖。");
+            }
             if (session.AllowExtract)
-                sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body -X POST \"{baseUrl}extract?path=<压缩包>&dest=<新目录>\"");
+            {
+                sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body -G -X POST --data-urlencode \"path=<压缩包>\" --data-urlencode \"dest=<新目录>\" \"{baseUrl}extract\"");
+                sb.AppendLine("  extract 解压到新目录；支持 zip/rar/7z/tar/gz；拒绝压缩包内符号链接；加密/分卷/特殊变体不支持；不覆盖。");
+            }
             if (session.AllowSymlink)
-                sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body -X POST \"{baseUrl}symlink?path=<新链接>&target=<根内相对目标>\"");
+            {
+                sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body -G -X POST --data-urlencode \"path=<新链接>\" --data-urlencode \"target=<根内相对目标>\" \"{baseUrl}symlink\"");
+                sb.AppendLine("  symlink 的 target 必须是根内相对路径且目标已存在；拒绝绝对路径/..；不覆盖。");
+            }
             if (session.AllowCopyFile || session.AllowCopyDirectory || session.AllowExtract)
             {
-                sb.AppendLine("复制/解压返回 202 + jobId；用下面的接口轮询，不要重复发起同一个大任务：");
-                sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body \"{baseUrl}job/<jobId>\"");
-                sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body -X POST \"{baseUrl}job/<jobId>/cancel\"");
-                sb.AppendLine("失败时 staging 会保留；检查后按提示调用 job-scoped cleanup（不是通用删除）：");
-                sb.AppendLine($"  curl.exe --noproxy \"*\" --fail-with-body -X POST \"{baseUrl}job/<jobId>/cleanup\"");
+                sb.AppendLine();
+                sb.AppendLine("长任务规则：");
+                sb.AppendLine("  - copy-file/copy-dir/extract 返回 202 + jobId；symlink 是同步 200。");
+                sb.AppendLine($"  - 查询：curl.exe --noproxy \"*\" --fail-with-body \"{baseUrl}job/<jobId>?format=json\"");
+                sb.AppendLine($"  - 列表：curl.exe --noproxy \"*\" --fail-with-body \"{baseUrl}jobs?format=json\"");
+                sb.AppendLine($"  - 取消：curl.exe --noproxy \"*\" --fail-with-body -X POST \"{baseUrl}job/<jobId>/cancel\"");
+                sb.AppendLine($"  - 清理：curl.exe --noproxy \"*\" --fail-with-body -X POST \"{baseUrl}job/<jobId>/cleanup\"");
+                sb.AppendLine("  - job state: queued / running / completed / failed / cancelled / interrupted。");
+                sb.AppendLine("  - 同一时间只运行一个长任务；长任务期间读取请求可能排队，但 job 状态查询不受影响。");
+                sb.AppendLine("  - 失败返回 errorCategory/error/hint/staging；先检查 staging，再按提示修正/清理/重试。");
+                sb.AppendLine("  - 连续 2-3 次失败停止；找不到原因或无法解决（如超过上限/格式不支持）直接告诉用户。");
+                sb.AppendLine("  - staging 是远端相对路径，可用 list/read 检查；cleanup 只对 failed/cancelled/interrupted 使用，且只清该 job 自己的 staging，不是通用删除。");
+                sb.AppendLine("  - 连接断开后不会自动续传；重连后检查 staging，清理或重试，不要假设旧 job 还在运行。");
             }
-            sb.AppendLine("写路径同样限制在可读范围内；符号链接默认拒绝。");
+            sb.AppendLine("所有 POST/查询参数中的空格和中文用 --data-urlencode 或 URL 编码，不要手工拼接。");
+            sb.AppendLine("写路径同样限制在可读范围内；跟随符号链接默认拒绝，创建符号链接需单独权限。");
             sb.AppendLine("不要尝试覆盖、重命名、删除或执行命令——本工具没有这些操作。");
             sb.AppendLine("所有操作都会记录到本机审计日志。");
         }

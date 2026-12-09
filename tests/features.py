@@ -125,6 +125,10 @@ def main():
               "copy-file" in writer.handoff and "copy-dir" in writer.handoff
               and "extract" in writer.handoff and "/cleanup" in writer.handoff,
               writer.handoff[:1000])
+        check("handoff documents job list, failure fields and limits",
+              "/jobs?format=json" in writer.handoff and "errorCategory" in writer.handoff
+              and "staging" in writer.handoff and "50 GiB" in writer.handoff
+              and "50,000" in writer.handoff, writer.handoff[:1500])
 
         # ---------------------------------------------------------- copy file
         status, source_stat, _ = json_call(writer, "stat", path="a.txt")
@@ -133,6 +137,20 @@ def main():
         check("copy-file completes", dto["state"] == "completed", dto)
         status, text, _ = text_call(writer, "read", path="a-copy.txt")
         check("copy-file preserves content", status == 200 and text == "hello\n", text)
+        curl = subprocess.run(
+            ["curl", "-sS", "--noproxy", "*", "--fail-with-body", "-G", "-X", "POST",
+             "--data-urlencode", "from=a.txt", "--data-urlencode", "to=curl-copy.txt",
+             f"{writer.base_url}copy-file"],
+            capture_output=True, text=True, timeout=30)
+        try:
+            curl_dto = json.loads(curl.stdout) if curl.returncode == 0 else {}
+        except Exception:
+            curl_dto = {}
+        check("handoff curl pattern encodes a POST query",
+              curl.returncode == 0 and curl_dto.get("state") in ("queued", "running", "completed"),
+              curl.stderr[:300] or curl.stdout[:300])
+        if curl_dto.get("jobId"):
+            wait_job(writer, curl_dto["jobId"], timeout=60)
         status, dest_stat, _ = json_call(writer, "stat", path="a-copy.txt")
         check("copy-file preserves mode and mtime",
               status == 200 and source_stat["entry"]["mode"] == dest_stat["entry"]["mode"]

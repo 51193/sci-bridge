@@ -24,6 +24,7 @@ internal sealed class MainForm : Form
     private readonly CheckBox _extractBox = new();
     private readonly CheckBox _symlinkCreateBox = new();
     private readonly Label _writeWarning = new();
+    private readonly Label _writeHint = new();
     private readonly TableLayoutPanel _writeOptions = new();
     private readonly Button _connectButton = new();
     private readonly Button _copyButton = new();
@@ -211,6 +212,13 @@ internal sealed class MainForm : Form
         _writeWarning.Visible = false;
         AddFullWidthRow(fields, _writeWarning);
 
+        _writeHint.AutoSize = true;
+        _writeHint.MaximumSize = new Size(600, 0);
+        _writeHint.ForeColor = SystemColors.GrayText;
+        _writeHint.Text = "复制/解压是长任务：返回 202 + jobId；失败 staging 保留，由 agent 运行 job-scoped cleanup。";
+        _writeHint.Visible = false;
+        AddFullWidthRow(fields, _writeHint);
+
         root.Controls.Add(fields, 0, 1);
 
         // ---- buttons
@@ -342,6 +350,7 @@ internal sealed class MainForm : Form
         tips.SetToolTip(_extractBox, "在远端新目录中解压常见压缩包；不覆盖已有目录。");
         tips.SetToolTip(_symlinkCreateBox, "创建指向根目录内目标的符号链接；不覆盖已有路径。");
         tips.SetToolTip(_writeWarning, "写操作会记录在审计日志中。");
+        tips.SetToolTip(_writeHint, "复制/解压失败时保留 staging；agent 用 job-scoped cleanup 清理。");
         tips.SetToolTip(_versionLabel, "版本来自构建时的 release tag；本地非发布构建显示 0.0.0-dev。");
         if (!string.IsNullOrWhiteSpace(BuildInfo.RepositoryUrl))
             tips.SetToolTip(_repoLink, BuildInfo.RepositoryUrl);
@@ -437,6 +446,7 @@ internal sealed class MainForm : Form
         _extractBox.Enabled = enabled;
         _symlinkCreateBox.Enabled = enabled;
         _writeWarning.Visible = enabled;
+        _writeHint.Visible = enabled;
     }
 
     private void OpenAuditFolder()

@@ -100,7 +100,7 @@ tests/
 ├─ sftp_server.py           基于 paramiko 的真实 SSH/SFTP 服务端（默认只读，可测试写、记录所有请求）
 ├─ bridge_client.py         测试共享的 HTTP 客户端/Bridge 进程辅助
 ├─ e2e.py                   79 项回归断言（真实 SSH 服务端 + 真实 HTTP 接口）
-├─ features.py              56 项 copy/extract/symlink/job/cleanup 特性断言
+├─ features.py              58 项 copy/extract/symlink/job/cleanup 特性断言
 ├─ go_server_check.py       20 项断言：验证 Go 测试服务器是合格的替身
 ├─ wine_check.py            8 项：用 Wine 验证交付的 Windows exe（自检/HTTP 路径）
 └─ wine_selftest.py         14 项断言：Windows 测试服务器 + Windows SciBridge 全链路
@@ -177,6 +177,7 @@ job 失败返回 `errorCategory`、`error`、`hint` 和 `staging`，agent 按提
 连续 2-3 次仍失败时，agent 应停止重试，把 jobId、错误和 staging 情况告诉用户；
 若问题可理解但无法解决（例如超过 50 GB），应直接告诉用户，而不是反复重试。
 第一版不做跨 SSH 重连的自动续传：连接中断后需要重新连接、清理 staging 再发起任务。
+同一时间只运行一个长任务；长任务期间同一 SFTP 连接上的读取请求会排队，job 状态查询不排队。
 
 解压格式：ZIP 用 .NET `ZipArchive`（能识别 Unix 符号链接）；TAR/GZIP/RAR 用
 SharpCompress 的流式 Reader；7z 用 SharpCompress 的随机访问 Archive + 本机临时文件。
@@ -240,7 +241,7 @@ python3 -m venv .venv && .venv/bin/pip install paramiko pyyaml
 # features.py 还需要本机的 7z/7za（用于生成 7z 测试包）
 
 .venv/bin/python tests/e2e.py             # 79 项：真实 SSH 服务端 + 真实 HTTP 回归
-.venv/bin/python tests/features.py        # 56 项：copy/extract/symlink/job/cleanup
+.venv/bin/python tests/features.py        # 58 项：copy/extract/symlink/job/cleanup
 # 可选：加一个真实 RAR 样本（+1 项）
 SCIBRIDGE_RAR_FIXTURE=/path/to/sample.rar .venv/bin/python tests/features.py
 .venv/bin/python tests/go_server_check.py # 20 项：Go 测试服务器是否合格
