@@ -19,6 +19,10 @@ internal sealed class MainForm : Form
     private readonly CheckBox _writeBox = new();
     private readonly CheckBox _uploadBox = new();
     private readonly CheckBox _mkdirBox = new();
+    private readonly CheckBox _copyFileBox = new();
+    private readonly CheckBox _copyDirBox = new();
+    private readonly CheckBox _extractBox = new();
+    private readonly CheckBox _symlinkCreateBox = new();
     private readonly Label _writeWarning = new();
     private readonly TableLayoutPanel _writeOptions = new();
     private readonly Button _connectButton = new();
@@ -89,7 +93,7 @@ internal sealed class MainForm : Form
             AutoSize = true,
             MaximumSize = new Size(730, 0),
             ForeColor = SystemColors.GrayText,
-            Text = "在本机连接机构服务器。默认只读；需要时可按需开启“仅新建文件/目录”的写权限。" +
+            Text = "在本机连接机构服务器。默认只读；需要时可按需开启受控的新建/复制/解压/符号链接权限。" +
                    "没有覆盖、删除、改名或远程命令。密码只用在这台电脑上。",
             Margin = new Padding(2, 0, 2, 10),
         };
@@ -140,13 +144,13 @@ internal sealed class MainForm : Form
         _readBox.Enabled = false;
         AddFullWidthRow(fields, _readBox);
 
-        _writeBox.Text = "允许写入（仅新建文件/目录，不能覆盖或删除）";
+        _writeBox.Text = "允许写入（受控的新建/复制/解压/符号链接，不覆盖或删除）";
         _writeBox.AutoSize = true;
         _writeBox.CheckedChanged += (_, _) => UpdateWriteOptions();
         AddFullWidthRow(fields, _writeBox);
 
         _writeOptions.ColumnCount = 2;
-        _writeOptions.RowCount = 2;
+        _writeOptions.RowCount = 6;
         _writeOptions.AutoSize = true;
         _writeOptions.Dock = DockStyle.Fill;
         _writeOptions.Visible = false;
@@ -156,7 +160,7 @@ internal sealed class MainForm : Form
 
         var guide = new BracePanel { Dock = DockStyle.Fill, Margin = new Padding(0) };
         _writeOptions.Controls.Add(guide, 0, 0);
-        _writeOptions.SetRowSpan(guide, 2);
+        _writeOptions.SetRowSpan(guide, 6);
 
         _uploadBox.Text = "上传新文件";
         _uploadBox.AutoSize = true;
@@ -174,12 +178,36 @@ internal sealed class MainForm : Form
         _mkdirBox.Anchor = AnchorStyles.Left;
         _writeOptions.Controls.Add(_mkdirBox, 1, 1);
 
+        _copyFileBox.Text = "复制文件（不覆盖）";
+        _copyFileBox.AutoSize = true;
+        _copyFileBox.Margin = new Padding(3, 2, 3, 2);
+        _copyFileBox.Anchor = AnchorStyles.Left;
+        _writeOptions.Controls.Add(_copyFileBox, 1, 2);
+
+        _copyDirBox.Text = "复制文件夹（不覆盖，可能很慢）";
+        _copyDirBox.AutoSize = true;
+        _copyDirBox.Margin = new Padding(3, 2, 3, 2);
+        _copyDirBox.Anchor = AnchorStyles.Left;
+        _writeOptions.Controls.Add(_copyDirBox, 1, 3);
+
+        _extractBox.Text = "解压压缩包（zip/rar/7z/tar/gz）";
+        _extractBox.AutoSize = true;
+        _extractBox.Margin = new Padding(3, 2, 3, 2);
+        _extractBox.Anchor = AnchorStyles.Left;
+        _writeOptions.Controls.Add(_extractBox, 1, 4);
+
+        _symlinkCreateBox.Text = "创建符号链接（目标必须在根目录内）";
+        _symlinkCreateBox.AutoSize = true;
+        _symlinkCreateBox.Margin = new Padding(3, 2, 3, 2);
+        _symlinkCreateBox.Anchor = AnchorStyles.Left;
+        _writeOptions.Controls.Add(_symlinkCreateBox, 1, 5);
+
         AddFullWidthRow(fields, _writeOptions);
 
         _writeWarning.AutoSize = true;
         _writeWarning.MaximumSize = new Size(600, 0);
         _writeWarning.ForeColor = Color.Firebrick;
-        _writeWarning.Text = "风险：写权限会让 Codex 在服务器上新建文件和目录；本版本不能覆盖、重命名或删除。";
+        _writeWarning.Text = "风险：写权限会让 Codex 在服务器上新建、复制、解压或创建符号链接；本版本不能覆盖、重命名或删除已有内容。";
         _writeWarning.Visible = false;
         AddFullWidthRow(fields, _writeWarning);
 
@@ -308,7 +336,11 @@ internal sealed class MainForm : Form
         var tips = new ToolTip();
         tips.SetToolTip(_rootBox, "例如 . 或 data/2024。Codex 无法访问这个目录之外的内容。");
         tips.SetToolTip(_symlinkBox, "符号链接可能指向可读根目录之外。默认不跟随更安全。");
-        tips.SetToolTip(_writeBox, "只允许新建文件/目录；不会覆盖、重命名或删除服务器上的任何内容。");
+        tips.SetToolTip(_writeBox, "写操作均受根目录约束；不会覆盖、重命名或删除服务器上的已有内容。");
+        tips.SetToolTip(_copyFileBox, "把服务器上的一个文件复制到新路径，保留权限和时间戳。");
+        tips.SetToolTip(_copyDirBox, "递归复制目录，拒绝符号链接；10GB/上千文件可能较慢。");
+        tips.SetToolTip(_extractBox, "在远端新目录中解压常见压缩包；不覆盖已有目录。");
+        tips.SetToolTip(_symlinkCreateBox, "创建指向根目录内目标的符号链接；不覆盖已有路径。");
         tips.SetToolTip(_writeWarning, "写操作会记录在审计日志中。");
         tips.SetToolTip(_versionLabel, "版本来自构建时的 release tag；本地非发布构建显示 0.0.0-dev。");
         if (!string.IsNullOrWhiteSpace(BuildInfo.RepositoryUrl))
@@ -361,6 +393,10 @@ internal sealed class MainForm : Form
         _writeBox.Checked = _settings.AllowWrite;
         _uploadBox.Checked = _settings.AllowUpload;
         _mkdirBox.Checked = _settings.AllowMkdir;
+        _copyFileBox.Checked = _settings.AllowCopyFile;
+        _copyDirBox.Checked = _settings.AllowCopyDirectory;
+        _extractBox.Checked = _settings.AllowExtract;
+        _symlinkCreateBox.Checked = _settings.AllowSymlink;
         _rememberBox.Checked = _settings.RememberPassword;
         UpdateWriteOptions();
 
@@ -381,6 +417,10 @@ internal sealed class MainForm : Form
         _settings.AllowWrite = _writeBox.Checked;
         _settings.AllowUpload = _uploadBox.Checked;
         _settings.AllowMkdir = _mkdirBox.Checked;
+        _settings.AllowCopyFile = _copyFileBox.Checked;
+        _settings.AllowCopyDirectory = _copyDirBox.Checked;
+        _settings.AllowExtract = _extractBox.Checked;
+        _settings.AllowSymlink = _symlinkCreateBox.Checked;
         _settings.RememberPassword = _rememberBox.Checked;
         _settings.PasswordBlob = _rememberBox.Checked ? SecretStore.Protect(_passwordBox.Text) : "";
         _settings.Save();
@@ -392,6 +432,10 @@ internal sealed class MainForm : Form
         _writeOptions.Visible = enabled;
         _uploadBox.Enabled = enabled;
         _mkdirBox.Enabled = enabled;
+        _copyFileBox.Enabled = enabled;
+        _copyDirBox.Enabled = enabled;
+        _extractBox.Enabled = enabled;
+        _symlinkCreateBox.Enabled = enabled;
         _writeWarning.Visible = enabled;
     }
 
@@ -457,14 +501,19 @@ internal sealed class MainForm : Form
         var allowWrite = _writeBox.Checked;
         var allowUpload = allowWrite && _uploadBox.Checked;
         var allowMkdir = allowWrite && _mkdirBox.Checked;
-        if (allowWrite && !allowUpload && !allowMkdir)
+        var allowCopyFile = allowWrite && _copyFileBox.Checked;
+        var allowCopyDir = allowWrite && _copyDirBox.Checked;
+        var allowExtract = allowWrite && _extractBox.Checked;
+        var allowSymlink = allowWrite && _symlinkCreateBox.Checked;
+        if (allowWrite && !allowUpload && !allowMkdir && !allowCopyFile &&
+            !allowCopyDir && !allowExtract && !allowSymlink)
         {
-            Warn("已勾选“允许写入”，但请至少选择“上传新文件”或“创建目录”。", _uploadBox);
+            Warn("已勾选“允许写入”，但请至少选择一个写子项。", _uploadBox);
             return;
         }
         if (allowWrite && !Dialogs.Confirm(this,
-                "将允许 Codex 在服务器上新建文件和目录。\n\n" +
-                "本版本不能覆盖、重命名或删除任何已有内容；所有操作会记录到审计日志。\n\n" +
+                "将允许 Codex 在服务器上新建、复制、解压或创建符号链接。\n\n" +
+                "本版本不能覆盖、重命名或删除任何已有内容；失败任务的 staging 可用 job-scoped cleanup 清理。\n\n" +
                 "确定开启写权限吗？", "确认开启写入"))
         {
             return;
@@ -473,7 +522,7 @@ internal sealed class MainForm : Form
         SaveSettingsFromFields();
 
         var request = new ConnectRequest(host, port, user, password, root, _symlinkBox.Checked,
-            allowUpload, allowMkdir);
+            allowUpload, allowMkdir, 20, allowCopyFile, allowCopyDir, allowExtract, allowSymlink);
 
         SetBusy(true);
         SetStatus("正在连接并验证服务器身份…");
@@ -484,7 +533,8 @@ internal sealed class MainForm : Form
             try
             {
                 var fs = SshConnector.Connect(request, _hostKeys, new UiInteraction(this));
-                var bridge = BridgeHost.Start(fs, host, port, user, allowUpload, allowMkdir);
+                var bridge = BridgeHost.Start(fs, host, port, user, allowUpload, allowMkdir,
+                    allowCopyFile, allowCopyDir, allowExtract, allowSymlink);
                 PostToUi(() => OnConnected(bridge));
             }
             catch (Exception ex)
@@ -513,7 +563,10 @@ internal sealed class MainForm : Form
             ? "账号主目录"
             : bridge.Session.Root;
 
-        var mode = bridge.Session.AllowUpload || bridge.Session.AllowMkdir ? "读写，仅新建" : "只读";
+        var hasWrite = bridge.Session.AllowUpload || bridge.Session.AllowMkdir ||
+                       bridge.Session.AllowCopyFile || bridge.Session.AllowCopyDirectory ||
+                       bridge.Session.AllowExtract || bridge.Session.AllowSymlink;
+        var mode = hasWrite ? "读写，受控操作" : "只读";
         SetStatus($"已连接（{mode}）：{bridge.Session.User}@{bridge.Session.Host}:{bridge.Session.Port}　" +
                   $"可读范围：{scopeText}。把下面的交接文字发给 Codex 即可开始。关闭窗口会断开连接。");
 
@@ -581,6 +634,10 @@ internal sealed class MainForm : Form
         _writeBox.Enabled = enabled;
         _uploadBox.Enabled = enabled && _writeBox.Checked;
         _mkdirBox.Enabled = enabled && _writeBox.Checked;
+        _copyFileBox.Enabled = enabled && _writeBox.Checked;
+        _copyDirBox.Enabled = enabled && _writeBox.Checked;
+        _extractBox.Enabled = enabled && _writeBox.Checked;
+        _symlinkCreateBox.Enabled = enabled && _writeBox.Checked;
     }
 
     private void SetStatus(string text) => _statusLabel.Text = text;

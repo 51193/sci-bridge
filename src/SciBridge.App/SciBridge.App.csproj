@@ -23,10 +23,10 @@
       dotnet publish ... -p:Version="<tag without v>"
     -->
     <Version>0.0.0-dev</Version>
-    <Product>SciBridge 只读科研数据桥</Product>
-    <AssemblyTitle>SciBridge 只读科研数据桥</AssemblyTitle>
+    <Product>SciBridge 科研数据桥（默认只读）</Product>
+    <AssemblyTitle>SciBridge 科研数据桥（默认只读）</AssemblyTitle>
     <Company>SciBridge</Company>
-    <Description>Read-only SSH/SFTP bridge for local AI agents on Windows.</Description>
+    <Description>Controlled SSH/SFTP bridge for local AI agents on Windows.</Description>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <ApplicationIcon>app.ico</ApplicationIcon>
 
